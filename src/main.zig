@@ -1,16 +1,16 @@
 const std = @import("std");
-const fs = std.fs;
+const linux = std.os.linux;
+const Io = std.Io;
 const mem = std.mem;
 const fmt = std.fmt;
 
 const max_path = 4096;
-const max_depth = 64;
 const max_pie = 10;
 
 const EntryList = std.ArrayList(Entry);
 
 const Entry = struct {
-    name: []u8,
+    name: []const u8,
     size: u64,
     is_dir: bool,
     children: EntryList,
@@ -39,22 +39,21 @@ const usage =
     \\
 ;
 
-fn die(comptime msg: []const u8) noreturn {
-    const stderr = fs.File.stderr();
+fn die(io: Io, comptime msg: []const u8) noreturn {
+    const stderr = Io.File.stderr();
     var buf: [1024]u8 = undefined;
-    var writer = stderr.writer(&buf);
+    var writer = stderr.writer(io, &buf);
     writer.interface.writeAll(msg) catch {};
     writer.interface.flush() catch {};
     std.process.exit(1);
 }
 
-fn parse_args(alloc: mem.Allocator) !Opts {
-    var args = try std.process.argsWithAllocator(alloc);
-    defer args.deinit();
+fn parse_args(io: Io, proc_args: std.process.Args) Opts {
+    var args = proc_args.iterate();
 
-    const stdout = fs.File.stdout();
+    const stdout = Io.File.stdout();
     var buf: [1024]u8 = undefined;
-    var writer = stdout.writer(&buf);
+    var writer = stdout.writer(io, &buf);
 
      _ = args.next();
 
@@ -67,22 +66,13 @@ fn parse_args(alloc: mem.Allocator) !Opts {
             writer.interface.flush() catch {};
             std.process.exit(0);
         } else if (arg[0] == '-') {
-            die(usage);
+            die(io, usage);
         } else {
             opts.path = arg;
         }
     }
 
     return opts;
-}
-
-fn resolve_path(alloc: mem.Allocator, path: []const u8) ![]u8 {
-    if (fs.path.isAbsolute(path)) {
-        return alloc.dupe(u8, path);
-    }
-    var buf: [max_path]u8 = undefined;
-    const cwd = try fs.cwd().realpath(".", &buf);
-    return fmt.allocPrint(alloc, "{s}/{s}", .{ cwd, path });
 }
 
 fn format_size(buf: []u8, size: u64) ![]const u8 {
@@ -107,41 +97,7 @@ fn get_color(name: []const u8) []const u8 {
     return colors[hash % colors.len];
 }
 
-fn open_dir(parent: fs.Dir, name: []const u8) ?fs.Dir {
-    return parent.openDir(name, .{ .iterate = true }) catch return null;
-}
-
-fn stat_size(dir: fs.Dir, name: []const u8) u64 {
-    const stat = dir.statFile(name) catch return 0;
-    return stat.size;
-}
-
-fn calc_dir_size(parent: fs.Dir, name: []const u8) u64 {
-    var dir = open_dir(parent, name) orelse return 0;
-    defer dir.close();
-
-    var total: u64 = 0;
-    var iter = dir.iterate();
-    while (iter.next() catch return total) |item| {
-        if (item.kind == .directory) {
-            total += calc_dir_size(dir, item.name);
-        } else {
-            total += stat_size(dir, item.name);
-        }
-    }
-    return total;
-}
-
-fn count_entries(dir: fs.Dir) usize {
-    var count: usize = 0;
-    var iter = dir.iterate();
-    while (iter.next() catch return count) |_| {
-        count += 1;
-    }
-    return count;
-}
-
-fn print_entry(writer: *std.Io.Writer, name: []const u8, size: u64, is_dir: bool, prefix: []const u8, is_last: bool) !void {
+fn print_entry(writer: *Io.Writer, name: []const u8, size: u64, is_dir: bool, prefix: []const u8, is_last: bool) !void {
     var size_buf: [64]u8 = undefined;
     const size_str = try format_size(&size_buf, size);
     const connector: []const u8 = if (is_last) "└── " else "├── ";
@@ -149,83 +105,27 @@ fn print_entry(writer: *std.Io.Writer, name: []const u8, size: u64, is_dir: bool
     try writer.print("{s}{s}{s}{s} [{s}]\n", .{ prefix, connector, name, suffix, size_str });
 }
 
-fn child_prefix(prefix: []const u8, is_last: bool, buf: []u8) ![]const u8 {
-    return fmt.bufPrint(buf, "{s}{s}", .{
-        prefix,
-        if (is_last) "    " else "│   ",
-    });
-}
+fn print_tree(arena: mem.Allocator, writer: *Io.Writer, children: []const Entry, prefix: *std.ArrayList(u8)) !void {
+    for (children, 1..) |child, i| {
+        const is_last = i == children.len;
+        try print_entry(writer, child.name, child.size, child.is_dir, prefix.items, is_last);
 
-fn stream_tree(writer: *std.Io.Writer, parent: fs.Dir, name: []const u8, prefix: []const u8, is_last: bool) !void {
-    var dir = open_dir(parent, name) orelse {
-        try print_entry(writer, name, 0, true, prefix, is_last);
-        return;
-    };
-    defer dir.close();
-
-    const total = calc_dir_size(parent, name);
-    try print_entry(writer, name, total, true, prefix, is_last);
-
-    const count = count_entries(dir);
-
-    var new_prefix_buf: [max_depth * 4]u8 = undefined;
-    const new_prefix = try child_prefix(prefix, is_last, &new_prefix_buf);
-
-    var iter = dir.iterate();
-    var i: usize = 0;
-    while (try iter.next()) |item| {
-        i += 1;
-        const child_is_last = i == count;
-
-        if (item.kind == .directory) {
-            try stream_tree(writer, dir, item.name, new_prefix, child_is_last);
-        } else {
-            const size = stat_size(dir, item.name);
-            try print_entry(writer, item.name, size, false, new_prefix, child_is_last);
-        }
+        const len = prefix.items.len;
+        try prefix.appendSlice(arena, if (is_last) "    " else "│   ");
+        try print_tree(arena, writer, child.children.items, prefix);
+        prefix.shrinkRetainingCapacity(len);
     }
 }
 
-fn run_stream(path: []const u8) !void {
-    var wbuf: [4096]u8 = undefined;
-    var writer = fs.File.stdout().writer(&wbuf);
-    const stdout = &writer.interface;
+fn write_text(arena: mem.Allocator, io: Io, path: []const u8, root: Entry) !void {
+    var buf: [4096]u8 = undefined;
+    var writer = Io.File.stdout().writer(io, &buf);
+    const w = &writer.interface;
 
-    var path_buf: [max_path]u8 = undefined;
-    const abs = try fs.cwd().realpath(path, &path_buf);
-
-    try stdout.print("{s}\n", .{abs});
-
-    var dir = open_dir(fs.cwd(), path) orelse {
-        try stdout.flush();
-        return;
-    };
-    defer dir.close();
-
-    const count = count_entries(dir);
-    var iter = dir.iterate();
-    var i: usize = 0;
-    while (try iter.next()) |item| {
-        i += 1;
-        const child_is_last = i == count;
-
-        if (item.kind == .directory) {
-            try stream_tree(stdout, dir, item.name, "", child_is_last);
-        } else {
-            const size = stat_size(dir, item.name);
-            try print_entry(stdout, item.name, size, false, "", child_is_last);
-        }
-    }
-    try stdout.flush();
-}
-
-fn free_entry(alloc: mem.Allocator, entry: *const Entry) void {
-    alloc.free(entry.name);
-    for (entry.children.items) |child| {
-        free_entry(alloc, &child);
-    }
-    var mut_children = entry.children;
-    mut_children.deinit(alloc);
+    try w.print("{s}\n", .{path});
+    var prefix: std.ArrayList(u8) = .empty;
+    try print_tree(arena, w, root.children.items, &prefix);
+    try w.flush();
 }
 
 fn sum_sizes(children: EntryList) u64 {
@@ -244,42 +144,31 @@ fn sort_entries(children: *EntryList) void {
     mem.sort(Entry, children.items, {}, entry_greater);
 }
 
-fn walk_dir(alloc: mem.Allocator, path: []const u8) anyerror!Entry {
-    var dir = fs.cwd().openDir(path, .{ .iterate = true }) catch |err| {
-        if (err == error.AccessDenied) {
-            const name = try alloc.dupe(u8, fs.path.basename(path));
-            return Entry{ .name = name, .size = 0, .is_dir = true, .children = .empty };
-        }
-        return err;
-    };
-    defer dir.close();
+/// Identifies the filesystem a directory lives on. std's Stat has no device field.
+fn device_id(dir: Io.Dir) ?u64 {
+    var stx: linux.Statx = undefined;
+    const rc = linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, .{}, &stx);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return @as(u64, stx.dev_major) << 32 | stx.dev_minor;
+}
 
-    var children = EntryList.empty;
-    errdefer {
-        for (children.items) |child| {
-            free_entry(alloc, &child);
-        }
-        children.deinit(alloc);
-    }
-
-    const initial_cap = 64;
-    try children.ensureTotalCapacity(alloc, initial_cap);
+/// Reads an open directory; the returned entry keeps `name`. Anything unreadable
+/// counts as empty, so only running out of memory stops the walk.
+fn walk_dir(arena: mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, root_dev: ?u64) mem.Allocator.Error!Entry {
+    var children: EntryList = .empty;
 
     var iter = dir.iterate();
-    while (try iter.next()) |item| {
+    while (iter.next(io) catch null) |item| {
         const child = if (item.kind == .directory)
-            try walk_subdir(alloc, path, item.name)
+            try walk_subdir(arena, io, dir, item.name, root_dev)
         else
-            try read_file(alloc, dir, item.name);
-        try children.append(alloc, child);
+            try read_file(arena, io, dir, item.name);
+        try children.append(arena, child);
     }
 
     sort_entries(&children);
 
-    const name = try alloc.dupe(u8, fs.path.basename(path));
-    errdefer alloc.free(name);
-
-    return Entry{
+    return .{
         .name = name,
         .size = sum_sizes(children),
         .is_dir = true,
@@ -287,32 +176,28 @@ fn walk_dir(alloc: mem.Allocator, path: []const u8) anyerror!Entry {
     };
 }
 
-fn walk_subdir(alloc: mem.Allocator, parent: []const u8, name: []const u8) anyerror!Entry {
-    const child_path = try fmt.allocPrint(alloc, "{s}/{s}", .{ parent, name });
-    defer alloc.free(child_path);
-    return walk_dir(alloc, child_path);
+/// Directories on another filesystem than the root are listed but not entered.
+fn walk_subdir(arena: mem.Allocator, io: Io, parent: Io.Dir, name: []const u8, root_dev: ?u64) mem.Allocator.Error!Entry {
+    const empty: Entry = .{ .name = try arena.dupe(u8, name), .size = 0, .is_dir = true, .children = .empty };
+
+    const dir = parent.openDir(io, name, .{ .iterate = true }) catch return empty;
+    defer dir.close(io);
+    if (device_id(dir) != root_dev) return empty;
+
+    return walk_dir(arena, io, dir, empty.name, root_dev);
 }
 
-fn read_file(alloc: mem.Allocator, dir: fs.Dir, name: []const u8) anyerror!Entry {
-    const stat = dir.statFile(name) catch |err| {
-        if (err == error.FileNotFound or err == error.AccessDenied) {
-            const entry_name = try alloc.dupe(u8, name);
-            return Entry{ .name = entry_name, .size = 0, .is_dir = false, .children = .empty };
-        }
-        return err;
-    };
-    const entry_name = try alloc.dupe(u8, name);
-    errdefer alloc.free(entry_name);
-
-    return Entry{
-        .name = entry_name,
-        .size = stat.size,
+fn read_file(arena: mem.Allocator, io: Io, dir: Io.Dir, name: []const u8) mem.Allocator.Error!Entry {
+    const size = if (dir.statFile(io, name, .{ .follow_symlinks = false })) |stat| stat.size else |_| 0;
+    return .{
+        .name = try arena.dupe(u8, name),
+        .size = size,
         .is_dir = false,
         .children = .empty,
     };
 }
 
-fn write_html_header(writer: *std.Io.Writer, title: []const u8) !void {
+fn write_html_header(writer: *Io.Writer, title: []const u8) !void {
     try writer.writeAll(
         \\<!DOCTYPE html>
         \\<html>
@@ -344,18 +229,18 @@ fn write_html_header(writer: *std.Io.Writer, title: []const u8) !void {
     );
 }
 
-fn write_html_footer(writer: *std.Io.Writer) !void {
+fn write_html_footer(writer: *Io.Writer) !void {
     try writer.writeAll("</body>\n</html>\n");
 }
 
-fn write_slice(writer: *std.Io.Writer, name: []const u8, dash: f64, circ: f64, offset: f64) !void {
+fn write_slice(writer: *Io.Writer, name: []const u8, dash: f64, circ: f64, offset: f64) !void {
     try writer.print(
         \\<circle cx="50" cy="50" r="40" fill="none" stroke="{s}" stroke-width="20" stroke-dasharray="{d:.2} {d:.2}" stroke-dashoffset="{d:.2}" transform="rotate(-90 50 50)"/>
         \\
     , .{ get_color(name), dash, circ, -offset });
 }
 
-fn write_pie_chart(writer: *std.Io.Writer, entry: Entry) !void {
+fn write_pie_chart(writer: *Io.Writer, entry: Entry) !void {
     if (entry.children.items.len == 0 or entry.size == 0) return;
 
     try writer.writeAll(
@@ -387,7 +272,7 @@ fn write_pie_chart(writer: *std.Io.Writer, entry: Entry) !void {
     try writer.writeAll("</svg>\n");
 }
 
-fn write_legend(writer: *std.Io.Writer, entry: Entry) !void {
+fn write_legend(writer: *Io.Writer, entry: Entry) !void {
     var size_buf: [64]u8 = undefined;
 
     try writer.writeAll("<div class=\"legend\">\n");
@@ -408,7 +293,7 @@ fn write_legend(writer: *std.Io.Writer, entry: Entry) !void {
     try writer.writeAll("</div>\n");
 }
 
-fn write_tree_html(writer: *std.Io.Writer, entry: Entry) !void {
+fn write_tree_html(writer: *Io.Writer, entry: Entry) !void {
     var size_buf: [64]u8 = undefined;
     const size_str = try format_size(&size_buf, entry.size);
     const cls: []const u8 = if (entry.is_dir) "dir" else "file";
@@ -428,13 +313,13 @@ fn write_tree_html(writer: *std.Io.Writer, entry: Entry) !void {
     try writer.writeAll("</ul>\n</li>\n");
 }
 
-fn write_html(alloc: mem.Allocator, entry: Entry) !void {
+fn write_html(io: Io, entry: Entry) !void {
     const path = "treemap.html";
-    const file = try fs.cwd().createFile(path, .{});
-    defer file.close();
+    const file = try Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
 
     var buf: [4096]u8 = undefined;
-    var writer = file.writer(&buf);
+    var writer = file.writer(io, &buf);
     const w = &writer.interface;
     try write_html_header(w, entry.name);
     try w.writeAll("<h1>treemap</h1>\n");
@@ -458,30 +343,29 @@ fn write_html(alloc: mem.Allocator, entry: Entry) !void {
     try write_html_footer(w);
     try w.flush();
 
-    _ = alloc;
-
     var owbuf: [4096]u8 = undefined;
-    var out_writer = fs.File.stdout().writer(&owbuf);
+    var out_writer = Io.File.stdout().writer(io, &owbuf);
     try out_writer.interface.print("wrote {s}\n", .{path});
     try out_writer.interface.flush();
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const alloc = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
 
-    const opts = try parse_args(alloc);
+    const opts = parse_args(io, init.minimal.args);
 
-    const abs_path = try resolve_path(alloc, opts.path);
-    defer alloc.free(abs_path);
+    const dir = try Io.Dir.cwd().openDir(io, opts.path, .{ .iterate = true });
+    defer dir.close(io);
 
+    var path_buf: [max_path]u8 = undefined;
+    const path = path_buf[0..try dir.realPath(io, &path_buf)];
+
+    const root = try walk_dir(arena, io, dir, Io.Dir.path.basename(path), device_id(dir));
     if (opts.html) {
-        const entry = try walk_dir(alloc, abs_path);
-        defer free_entry(alloc, &entry);
-        try write_html(alloc, entry);
+        try write_html(io, root);
     } else {
-        try run_stream(abs_path);
+        try write_text(arena, io, path, root);
     }
 }
 
